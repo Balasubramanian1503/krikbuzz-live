@@ -51,6 +51,11 @@ const safeUser = (u: any) => ({
   role: u.role
 });
 
+// Safely normalize Express route parameters.
+function getMatchId(id: string | string[] | undefined): string {
+  return Array.isArray(id) ? (id[0] ?? '') : (id ?? '');
+}
+
 const bucketFor = (n: number) =>
   n <= 5
     ? PredictionBucket.ZERO_TO_FIVE
@@ -85,9 +90,7 @@ app.post('/api/auth/signup', async (q, r) => {
   }
 
   try {
-    // Keep the plain-text password out of Prisma user data.
     const { password, ...userData } = s.data;
-
     const passwordHash = await bcrypt.hash(password, 12);
 
     const u = await db.user.create({
@@ -168,11 +171,12 @@ app.get('/api/matches', async (_q, r) => {
 
 // BALL HISTORY
 app.get('/api/matches/:id/balls', async (q, r) => {
+  const matchId = getMatchId(q.params.id);
   const since = Math.max(0, Number(q.query.since) || 0);
 
   const balls = await db.ball.findMany({
     where: {
-      matchId: q.params.id,
+      matchId,
       seq: { gt: since }
     },
     orderBy: { seq: 'asc' },
@@ -184,8 +188,10 @@ app.get('/api/matches/:id/balls', async (q, r) => {
 
 // SCORE
 app.get('/api/matches/:id/score', async (q, r) => {
+  const matchId = getMatchId(q.params.id);
+
   const balls = await db.ball.findMany({
-    where: { matchId: q.params.id },
+    where: { matchId },
     orderBy: { seq: 'asc' }
   });
 
@@ -206,6 +212,7 @@ app.get('/api/matches/:id/score', async (q, r) => {
 // PREDICTIONS
 app.post('/api/matches/:id/predictions', requireAuth, async (q, r) => {
   const req = q as AuthedRequest;
+  const matchId = getMatchId(q.params.id);
 
   const s = z.object({
     innings: z.number().int().min(1).max(2),
@@ -221,7 +228,7 @@ app.post('/api/matches/:id/predictions', requireAuth, async (q, r) => {
 
   const current = await db.ball.findFirst({
     where: {
-      matchId: q.params.id,
+      matchId,
       innings: s.data.innings
     },
     orderBy: { seq: 'desc' }
@@ -237,7 +244,7 @@ app.post('/api/matches/:id/predictions', requireAuth, async (q, r) => {
     const p = await db.prediction.create({
       data: {
         userId: req.user!.id,
-        matchId: q.params.id,
+        matchId,
         innings: s.data.innings,
         over: s.data.over,
         bucket:
@@ -268,9 +275,11 @@ app.post('/api/matches/:id/predictions', requireAuth, async (q, r) => {
 
 // LEADERBOARD
 app.get('/api/matches/:id/leaderboard', async (q, r) => {
+  const matchId = getMatchId(q.params.id);
+
   const rows = await db.prediction.groupBy({
     by: ['userId'],
-    where: { matchId: q.params.id },
+    where: { matchId },
     _sum: { points: true },
     orderBy: { _sum: { points: 'desc' } },
     take: 20
@@ -296,8 +305,10 @@ app.get('/api/matches/:id/leaderboard', async (q, r) => {
 
 // CHAT HISTORY
 app.get('/api/matches/:id/chat', async (q, r) => {
+  const matchId = getMatchId(q.params.id);
+
   const messages = await db.chatMessage.findMany({
-    where: { matchId: q.params.id },
+    where: { matchId },
     include: {
       user: { select: { name: true } }
     },
@@ -314,6 +325,7 @@ const chatHits = new Map<string, number[]>();
 // SEND CHAT MESSAGE
 app.post('/api/matches/:id/chat', requireAuth, async (q, r) => {
   const req = q as AuthedRequest;
+  const matchId = getMatchId(q.params.id);
 
   const s = z.object({
     text: z.string().trim().min(1).max(500)
@@ -346,7 +358,7 @@ app.post('/api/matches/:id/chat', requireAuth, async (q, r) => {
 
   const m = await db.chatMessage.create({
     data: {
-      matchId: q.params.id,
+      matchId,
       userId: req.user!.id,
       text: s.data.text
     },
@@ -355,13 +367,15 @@ app.post('/api/matches/:id/chat', requireAuth, async (q, r) => {
     }
   });
 
-  io.to(`chat:${q.params.id}`).emit('chat', m);
+  io.to(`chat:${matchId}`).emit('chat', m);
 
   r.status(201).json({ message: m });
 });
 
 // AI MATCH ASSISTANT
 app.post('/api/matches/:id/ask', async (q, r) => {
+  const matchId = getMatchId(q.params.id);
+
   const s = z.object({
     question: z.string().trim().min(3).max(300)
   }).safeParse(q.body);
@@ -375,7 +389,7 @@ app.post('/api/matches/:id/ask', async (q, r) => {
   const question = s.data.question.toLowerCase();
 
   const balls = await db.ball.findMany({
-    where: { matchId: q.params.id },
+    where: { matchId },
     orderBy: { seq: 'asc' }
   });
 
@@ -414,7 +428,6 @@ app.post('/api/matches/:id/ask', async (q, r) => {
 
   } else if (/over|overs/.test(question)) {
     const n = balls.filter(b => b.legal).length;
-
     answer = `${Math.floor(n / 6)}.${n % 6} overs have been completed (legal balls only).`;
   }
 
@@ -423,7 +436,8 @@ app.post('/api/matches/:id/ask', async (q, r) => {
 
 // ADMIN SIMULATE
 app.post('/api/matches/:id/simulate', requireAuth, requireAdmin, async (q, r) => {
-  const b = await addBall(q.params.id);
+  const matchId = getMatchId(q.params.id);
+  const b = await addBall(matchId);
   r.json({ ball: b });
 });
 
