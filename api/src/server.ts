@@ -226,21 +226,28 @@ app.post('/api/matches/:id/predictions', requireAuth, async (q, r) => {
     });
   }
 
-  const current = await db.ball.findFirst({
-    where: {
-      matchId,
-      innings: s.data.innings
-    },
-    orderBy: { seq: 'desc' }
-  });
-
-  if (current && current.over >= s.data.over) {
-    return r.status(409).json({
-      error: 'Predictions are locked for this over'
-    });
-  }
-
   try {
+    // Find the latest delivery recorded for this innings.
+    const current = await db.ball.findFirst({
+      where: {
+        matchId,
+        innings: s.data.innings
+      },
+      orderBy: { seq: 'desc' }
+    });
+
+    // Before the first delivery, over 0 is available.
+    // Once an over starts, only the following over is available.
+    const expectedOver = (current?.over ?? -1) + 1;
+
+    if (s.data.over !== expectedOver) {
+      return r.status(409).json({
+        error: current
+          ? 'Predictions are locked for the current over. Select the next over.'
+          : 'Invalid prediction over.'
+      });
+    }
+
     const p = await db.prediction.create({
       data: {
         userId: req.user!.id,
