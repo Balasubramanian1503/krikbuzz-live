@@ -1,0 +1,1 @@
+{"buildCommand":"npm install && npm run build -w web","outputDirectory":"web/dist","installCommand":"npm install","framework":"vite"}

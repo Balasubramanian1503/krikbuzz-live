@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: krikbuzz-api
+    runtime: node
+    rootDir: .
+    buildCommand: npm install && npm run db:generate && npm run build -w api
+    startCommand: npm run start -w api
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_URL
+        sync: false
+      - key: JWT_SECRET
+        generateValue: true
+      - key: CLIENT_ORIGIN
+        sync: false

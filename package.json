@@ -1,0 +1,15 @@
+{
+  "name": "krikbuzz-live",
+  "private": true,
+  "version": "1.0.0",
+  "workspaces": ["api", "web"],
+  "scripts": {
+    "dev": "concurrently \"npm run dev -w api\" \"npm run dev -w web\"",
+    "build": "npm run build -w web",
+    "start": "npm run start -w api",
+    "db:generate": "npm run db:generate -w api",
+    "db:push": "npm run db:push -w api",
+    "db:seed": "npm run db:seed -w api"
+  },
+  "devDependencies": {"concurrently":"^9.1.2"}
+}
