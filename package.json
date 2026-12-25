@@ -2,7 +2,10 @@
   "name": "krikbuzz-live",
   "private": true,
   "version": "1.0.0",
-  "workspaces": ["api", "web"],
+  "workspaces": [
+    "api",
+    "web"
+  ],
   "scripts": {
     "dev": "concurrently \"npm run dev -w api\" \"npm run dev -w web\"",
     "build": "npm run build -w web",
@@ -11,5 +14,10 @@
     "db:push": "npm run db:push -w api",
     "db:seed": "npm run db:seed -w api"
   },
-  "devDependencies": {"concurrently":"^9.1.2"}
+  "devDependencies": {
+    "concurrently": "^9.1.2"
+  },
+  "dependencies": {
+    "socket.io-client": "^4.8.4"
+  }
 }

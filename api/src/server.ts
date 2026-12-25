@@ -520,7 +520,9 @@ io.on('connection', async (socket) => {
       socket.emit('ball', { type: 'ball', ...b });
     }
 
-    const last = missed.at(-1)?.seq || since;
+    const last = missed.length > 0
+      ? missed[missed.length - 1].seq
+      : since;
 
     client.pending.sort((a, b) => a.seq - b.seq);
 
@@ -705,11 +707,12 @@ async function addBall(matchId: string) {
     });
 
   // Calculate prediction points after the over finishes.
+  // Use the delivery's actual innings instead of hardcoding innings 1.
   if (saved.legal && saved.ball === 6) {
     const overBalls = await db.ball.findMany({
       where: {
         matchId,
-        innings: 1,
+        innings: saved.innings,
         over: saved.over
       },
       orderBy: { seq: 'asc' }
@@ -725,7 +728,7 @@ async function addBall(matchId: string) {
     const preds = await db.prediction.findMany({
       where: {
         matchId,
-        innings: 1,
+        innings: saved.innings,
         over: saved.over,
         scored: false
       }
