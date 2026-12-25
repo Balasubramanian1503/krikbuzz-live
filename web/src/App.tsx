@@ -26,6 +26,7 @@ type User = {
 
 type Ball = {
   seq: number;
+  innings: number;
   over: number;
   ball: number;
   runs: number;
@@ -36,6 +37,46 @@ type Ball = {
   kind: string;
   commentary?: string;
   legal: boolean;
+  inningsFinished?: boolean;
+  matchStatus?: string;
+};
+
+type InningsScore = {
+  innings: number;
+  runs: number;
+  wickets: number;
+  legalBalls: number;
+  overs: string;
+  runRate: number;
+};
+
+type Scoreboard = {
+  runs: number;
+  wickets: number;
+  legalBalls: number;
+  overs: string;
+  runRate: number;
+  innings: InningsScore[];
+  currentInnings: number;
+  matchStatus: string;
+  target: number;
+};
+
+const emptyInnings = (innings: number): InningsScore => ({
+  innings,
+  runs: 0,
+  wickets: 0,
+  legalBalls: 0,
+  overs: '0.0',
+  runRate: 0
+});
+
+const emptyScoreboard: Scoreboard = {
+  ...emptyInnings(1),
+  innings: [emptyInnings(1), emptyInnings(2)],
+  currentInnings: 1,
+  matchStatus: 'LIVE',
+  target: 1
 };
 
 export default function App() {
@@ -55,12 +96,7 @@ export default function App() {
   const [authError, setAuthError] = useState('');
 
   const [balls, setBalls] = useState<Ball[]>([]);
-  const [score, setScore] = useState({
-    runs: 0,
-    wickets: 0,
-    overs: '0.0',
-    runRate: 0
-  });
+  const [score, setScore] = useState<Scoreboard>(emptyScoreboard);
 
   const [connected, setConnected] = useState(false);
   const [chat, setChat] = useState<any[]>([]);
@@ -78,16 +114,34 @@ export default function App() {
     setTimeout(() => setToast(''), 3000);
   };
 
-  // Load initial match information.
+  // LOAD INITIAL MATCH INFORMATION
   useEffect(() => {
     let live = true;
 
     api.get('/matches/demo/score')
       .then((response) => {
-        if (live) {
-          setScore(response.data);
-          setBalls(response.data.balls.slice(-40));
-        }
+        if (!live) return;
+
+        const data = response.data;
+
+        const inningsScores: InningsScore[] = [1, 2].map((innings) =>
+          data.innings?.find(
+            (item: InningsScore) => item.innings === innings
+          ) || emptyInnings(innings)
+        );
+
+        const currentInnings = data.currentInnings || 1;
+        const currentScore = inningsScores[currentInnings - 1];
+
+        setScore({
+          ...currentScore,
+          innings: inningsScores,
+          currentInnings,
+          matchStatus: data.matchStatus || 'LIVE',
+          target: data.target || inningsScores[0].runs + 1
+        });
+
+        setBalls((data.balls || []).slice(-40));
       })
       .catch(() => {});
 
@@ -99,7 +153,9 @@ export default function App() {
 
     api.get('/matches/demo/leaderboard')
       .then((response) => {
-        if (live) setLeaderboard(response.data.leaderboard || []);
+        if (live) {
+          setLeaderboard(response.data.leaderboard || []);
+        }
       })
       .catch(() => {});
 
@@ -108,7 +164,7 @@ export default function App() {
     };
   }, []);
 
-  // Connect to the live ball-by-ball feed.
+  // CONNECT TO THE LIVE BALL-BY-BALL FEED
   useEffect(() => {
     let s: Socket | undefined;
     let stopped = false;
@@ -120,8 +176,11 @@ export default function App() {
 
         if (stopped) return;
 
-        const initial: Ball[] = response.data.balls;
-        last = initial.length > 0 ? initial[initial.length - 1].seq : 0;
+        const initial: Ball[] = response.data.balls || [];
+
+        last = initial.length > 0
+          ? initial[initial.length - 1].seq
+          : 0;
 
         setBalls(initial.slice(-40));
 
@@ -157,26 +216,47 @@ export default function App() {
           );
 
           setScore((previous) => {
-            const totalRuns =
-              previous.runs + ball.runs + ball.extras;
+            const inningsScores = [1, 2].map((innings) => {
+              const oldScore =
+                previous.innings.find(
+                  (item) => item.innings === innings
+                ) || emptyInnings(innings);
 
-            const totalWickets =
-              previous.wickets + ball.wickets;
+              if (innings !== ball.innings) {
+                return oldScore;
+              }
 
-            const oldLegalBalls =
-              Math.floor(Number(previous.overs.split('.')[0]) * 6) +
-              Number(previous.overs.split('.')[1]);
+              const runs = oldScore.runs + ball.runs + ball.extras;
+              const wickets = oldScore.wickets + ball.wickets;
+              const legalBalls =
+                oldScore.legalBalls + (ball.legal ? 1 : 0);
 
-            const legalBalls =
-              oldLegalBalls + (ball.legal ? 1 : 0);
+              return {
+                innings,
+                runs,
+                wickets,
+                legalBalls,
+                overs: `${Math.floor(legalBalls / 6)}.${legalBalls % 6}`,
+                runRate: legalBalls
+                  ? Number((runs / (legalBalls / 6)).toFixed(2))
+                  : 0
+              };
+            });
+
+            // Move the display to innings two as soon as innings one ends.
+            const currentInnings =
+              ball.inningsFinished && ball.innings === 1
+                ? 2
+                : ball.innings;
+
+            const currentScore = inningsScores[currentInnings - 1];
 
             return {
-              runs: totalRuns,
-              wickets: totalWickets,
-              overs: `${Math.floor(legalBalls / 6)}.${legalBalls % 6}`,
-              runRate: legalBalls
-                ? Number((totalRuns / (legalBalls / 6)).toFixed(2))
-                : 0
+              ...currentScore,
+              innings: inningsScores,
+              currentInnings,
+              matchStatus: ball.matchStatus || previous.matchStatus,
+              target: inningsScores[0].runs + 1
             };
           });
         });
@@ -186,6 +266,11 @@ export default function App() {
             [...previous, message].slice(-60)
           );
         });
+
+        s.on('socket_error', (error: any) => {
+          notify(error.message || 'Live feed synchronization error');
+        });
+
       } catch {
         setConnected(false);
       }
@@ -199,19 +284,26 @@ export default function App() {
     };
   }, []);
 
-  // Calculate runs in the current over.
+  // CALCULATE RUNS IN THE CURRENT OVER
   const overRuns = useMemo(() => {
-    const currentOver = balls.length > 0 ? balls[balls.length - 1].over : 0;
+    const latestBall = balls.length > 0
+      ? balls[balls.length - 1]
+      : null;
+
+    if (!latestBall) return 0;
 
     return balls
-      .filter((ball) => ball.over === currentOver)
+      .filter((ball) =>
+        ball.innings === latestBall.innings &&
+        ball.over === latestBall.over
+      )
       .reduce(
         (total, ball) => total + ball.runs + ball.extras,
         0
       );
   }, [balls]);
 
-  // Login and signup.
+  // LOGIN AND SIGNUP
   async function auth(event: FormEvent) {
     event.preventDefault();
     setAuthError('');
@@ -244,6 +336,7 @@ export default function App() {
       setPassword('');
 
       notify('Welcome to Krikbuzz Live');
+
     } catch (error: any) {
       setAuthError(
         error.response?.data?.error ||
@@ -252,7 +345,7 @@ export default function App() {
     }
   }
 
-  // Logout.
+  // LOGOUT
   function logout() {
     localStorage.removeItem('krikbuzz_token');
     localStorage.removeItem('krikbuzz_user');
@@ -261,7 +354,7 @@ export default function App() {
     notify('You have been signed out');
   }
 
-  // Send a match chat message.
+  // SEND CHAT MESSAGE
   async function sendChat(event: FormEvent) {
     event.preventDefault();
 
@@ -281,6 +374,7 @@ export default function App() {
       });
 
       setChatText('');
+
     } catch (error: any) {
       notify(
         error.response?.data?.error ||
@@ -289,7 +383,7 @@ export default function App() {
     }
   }
 
-  // Ask the AI match assistant.
+  // ASK THE AI MATCH ASSISTANT
   async function ask(event: FormEvent) {
     event.preventDefault();
 
@@ -305,6 +399,7 @@ export default function App() {
       );
 
       setAnswer(response.data.answer);
+
     } catch {
       setAnswer(
         'Unable to reach the match assistant right now.'
@@ -314,25 +409,30 @@ export default function App() {
     }
   }
 
-  // Submit a prediction for the next over.
+  // SUBMIT A PREDICTION FOR THE NEXT OVER
   async function predict() {
     if (!user) {
       setAuthOpen(true);
       return;
     }
 
-    if (!prediction) return;
+    if (!prediction || score.matchStatus === 'COMPLETED') return;
 
-    const currentOver =
-      balls.length > 0
-        ? balls[balls.length - 1].over
-        : -1;
+    const predictionInnings = score.currentInnings;
+
+    const inningsBalls = balls.filter(
+      (ball) => ball.innings === predictionInnings
+    );
+
+    const currentOver = inningsBalls.length > 0
+      ? inningsBalls[inningsBalls.length - 1].over
+      : -1;
 
     const nextOver = currentOver + 1;
 
     try {
       await api.post('/matches/demo/predictions', {
-        innings: 1,
+        innings: predictionInnings,
         over: nextOver,
         bucket: prediction
       });
@@ -347,6 +447,7 @@ export default function App() {
       setLeaderboard(
         response.data.leaderboard || []
       );
+
     } catch (error: any) {
       notify(
         error.response?.data?.error ||
@@ -354,6 +455,10 @@ export default function App() {
       );
     }
   }
+
+  const india = score.innings[0];
+  const australia = score.innings[1];
+  const completed = score.matchStatus === 'COMPLETED';
 
   return (
     <div className="app-shell">
@@ -373,7 +478,9 @@ export default function App() {
         </nav>
 
         <div className="top-actions">
-          <span className="live-pill"><i /> LIVE</span>
+          <span className="live-pill">
+            {completed ? 'COMPLETED' : <><i /> LIVE</>}
+          </span>
 
           {user ? (
             <button className="user-chip" onClick={logout}>
@@ -406,7 +513,9 @@ export default function App() {
         <section className="hero" id="matches">
           <div className="hero-top">
             <span className="series">INTERNATIONAL · T20</span>
-            <span className="live-label"><i /> LIVE NOW</span>
+            <span className={`live-label ${completed ? 'status-complete' : ''}`}>
+              {completed ? 'MATCH COMPLETED' : <><i /> LIVE NOW</>}
+            </span>
           </div>
 
           <h1>
@@ -414,7 +523,7 @@ export default function App() {
           </h1>
 
           <p className="match-meta">
-            1st T20I <b>·</b> Demo match <b>·</b> Always live
+            1st T20I <b>·</b> Demo match
           </p>
 
           <div className="score-row">
@@ -422,9 +531,9 @@ export default function App() {
               <div className="team-flag india">IND</div>
               <div>
                 <strong>
-                  {score.runs}<small>/{score.wickets}</small>
+                  {india.runs}<small>/{india.wickets}</small>
                 </strong>
-                <span>INDIA</span>
+                <span>INDIA · {india.overs} OV</span>
               </div>
             </div>
 
@@ -434,8 +543,10 @@ export default function App() {
 
             <div className="team-score right">
               <div>
-                <strong>—<small>/—</small></strong>
-                <span>AUSTRALIA</span>
+                <strong>
+                  {australia.runs}<small>/{australia.wickets}</small>
+                </strong>
+                <span>AUSTRALIA · {australia.overs} OV</span>
               </div>
               <div className="team-flag aus">AUS</div>
             </div>
@@ -446,19 +557,39 @@ export default function App() {
               <span>OVERS</span>
               <strong>{score.overs}</strong>
             </div>
+
             <div>
               <span>RUN RATE</span>
               <strong>{score.runRate.toFixed(2)}</strong>
             </div>
+
             <div>
               <span>LAST OVER</span>
               <strong>{overRuns} runs</strong>
             </div>
+
             <div>
               <span>STATUS</span>
-              <strong className="status-live">In progress</strong>
+              <strong className={completed ? '' : 'status-live'}>
+                {completed ? 'Completed' : `Innings ${score.currentInnings}`}
+              </strong>
             </div>
           </div>
+
+          {score.currentInnings === 2 && !completed && (
+            <p className="match-meta">
+              Australia needs{' '}
+              {Math.max(0, score.target - australia.runs)} runs to win.
+              Target: {score.target}
+            </p>
+          )}
+
+          {completed && (
+            <p className="match-meta">
+              Final score: India {india.runs}/{india.wickets} ·
+              Australia {australia.runs}/{australia.wickets}
+            </p>
+          )}
 
           <div className="hero-foot">
             <span>
@@ -504,7 +635,7 @@ export default function App() {
                 {balls.slice().reverse().map((ball) => (
                   <article className="delivery" key={ball.seq}>
                     <div className="ball-number">
-                      {ball.over}.{ball.ball}
+                      I{ball.innings} · {ball.over}.{ball.ball}
                     </div>
 
                     <div className="delivery-body">
@@ -551,18 +682,32 @@ export default function App() {
             ) : (
               <div className="scorecard">
                 <div className="scorecard-line">
-                  <span>Team total</span>
-                  <strong>{score.runs}/{score.wickets}</strong>
+                  <span>India · 1st innings</span>
+                  <strong>{india.runs}/{india.wickets}</strong>
                 </div>
 
                 <div className="scorecard-line">
-                  <span>Overs completed</span>
-                  <strong>{score.overs}</strong>
+                  <span>India overs · Run rate</span>
+                  <strong>
+                    {india.overs} · {india.runRate.toFixed(2)}
+                  </strong>
                 </div>
 
                 <div className="scorecard-line">
-                  <span>Run rate</span>
-                  <strong>{score.runRate}</strong>
+                  <span>Australia · 2nd innings</span>
+                  <strong>{australia.runs}/{australia.wickets}</strong>
+                </div>
+
+                <div className="scorecard-line">
+                  <span>Australia overs · Run rate</span>
+                  <strong>
+                    {australia.overs} · {australia.runRate.toFixed(2)}
+                  </strong>
+                </div>
+
+                <div className="scorecard-line">
+                  <span>Match status</span>
+                  <strong>{score.matchStatus}</strong>
                 </div>
 
                 <p className="note">
@@ -621,7 +766,9 @@ export default function App() {
               </div>
 
               <p className="side-copy">
-                How many runs will come in the next over?
+                {completed
+                  ? 'This match has finished. Predictions are closed.'
+                  : `How many runs will come in the next over of innings ${score.currentInnings}?`}
               </p>
 
               <div className="prediction-options">
@@ -630,6 +777,7 @@ export default function App() {
                     key={value}
                     className={prediction === value ? 'chosen' : ''}
                     onClick={() => setPrediction(value)}
+                    disabled={completed}
                   >
                     {value}
                     <small>
@@ -645,7 +793,7 @@ export default function App() {
 
               <button
                 className="primary-btn"
-                disabled={!prediction}
+                disabled={!prediction || completed}
                 onClick={predict}
               >
                 Lock prediction <ArrowUpRight size={15} />

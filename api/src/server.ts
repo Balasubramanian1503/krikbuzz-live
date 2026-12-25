@@ -1,4 +1,3 @@
-
 import 'dotenv/config';
 import express from 'express';
 import http from 'node:http';
@@ -28,7 +27,7 @@ app.use(cors({
 
 app.use(express.json({ limit: '20kb' }));
 
-// General API rate limiting
+// GENERAL API RATE LIMITING
 app.use('/api', rateLimit({
   windowMs: 60_000,
   limit: 180,
@@ -36,7 +35,7 @@ app.use('/api', rateLimit({
   legacyHeaders: false
 }));
 
-// Dedicated login protection: 10 attempts per 15 minutes per IP.
+// LOGIN RATE LIMITING
 const loginLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   limit: 10,
@@ -63,7 +62,6 @@ const safeUser = (u: any) => ({
   role: u.role
 });
 
-// Safely normalize Express route parameters.
 function getMatchId(id: string | string[] | undefined): string {
   return Array.isArray(id) ? (id[0] ?? '') : (id ?? '');
 }
@@ -81,6 +79,52 @@ const bucketValue = (b: PredictionBucket) =>
     : b === PredictionBucket.SIX_TO_TEN
       ? 1
       : 2;
+
+// SCORE PREDICTIONS FOR A COMPLETED OVER
+async function scorePredictionsForOver(
+  matchId: string,
+  innings: number,
+  over: number
+) {
+  const overBalls = await db.ball.findMany({
+    where: {
+      matchId,
+      innings,
+      over
+    },
+    orderBy: { seq: 'asc' }
+  });
+
+  const total = overBalls.reduce(
+    (n, ball) => n + ball.runs + ball.extras,
+    0
+  );
+
+  const actual = bucketFor(total);
+
+  const predictions = await db.prediction.findMany({
+    where: {
+      matchId,
+      innings,
+      over,
+      scored: false
+    }
+  });
+
+  for (const prediction of predictions) {
+    const difference = Math.abs(
+      bucketValue(prediction.bucket) - bucketValue(actual)
+    );
+
+    await db.prediction.update({
+      where: { id: prediction.id },
+      data: {
+        points: difference === 0 ? 10 : difference === 1 ? 3 : 0,
+        scored: true
+      }
+    });
+  }
+}
 
 // HEALTH CHECK
 app.get('/api/health', (_q, r) => {
@@ -202,21 +246,74 @@ app.get('/api/matches/:id/balls', async (q, r) => {
 app.get('/api/matches/:id/score', async (q, r) => {
   const matchId = getMatchId(q.params.id);
 
-  const balls = await db.ball.findMany({
-    where: { matchId },
-    orderBy: { seq: 'asc' }
+  const [match, balls] = await Promise.all([
+    db.match.findUnique({
+      where: { id: matchId }
+    }),
+    db.ball.findMany({
+      where: { matchId },
+      orderBy: { seq: 'asc' }
+    })
+  ]);
+
+  if (!match) {
+    return r.status(404).json({
+      error: 'Match not found'
+    });
+  }
+
+  const inningsScores = [1, 2].map(innings => {
+    const inningsBalls = balls.filter(
+      ball => ball.innings === innings
+    );
+
+    const runs = inningsBalls.reduce(
+      (total, ball) => total + ball.runs + ball.extras,
+      0
+    );
+
+    const wickets = inningsBalls.reduce(
+      (total, ball) => total + ball.wickets,
+      0
+    );
+
+    const legalBalls = inningsBalls.filter(
+      ball => ball.legal
+    ).length;
+
+    return {
+      innings,
+      runs,
+      wickets,
+      legalBalls,
+      overs: `${Math.floor(legalBalls / 6)}.${legalBalls % 6}`,
+      runRate: legalBalls
+        ? Number((runs / (legalBalls / 6)).toFixed(2))
+        : 0
+    };
   });
 
-  const runs = balls.reduce((a, b) => a + b.runs + b.extras, 0);
-  const wickets = balls.reduce((a, b) => a + b.wickets, 0);
-  const legal = balls.filter(b => b.legal).length;
+  const firstInnings = inningsScores[0];
+  const secondInnings = inningsScores[1];
+
+  const firstInningsFinished =
+    firstInnings.legalBalls >= 120 ||
+    firstInnings.wickets >= 10;
+
+  const currentInnings =
+    secondInnings.legalBalls > 0 ||
+    firstInningsFinished
+      ? 2
+      : 1;
+
+  const currentScore = inningsScores[currentInnings - 1];
 
   r.json({
-    runs,
-    wickets,
-    legalBalls: legal,
-    overs: `${Math.floor(legal / 6)}.${legal % 6}`,
-    runRate: legal ? Number((runs / (legal / 6)).toFixed(2)) : 0,
+    ...currentScore,
+    currentInnings,
+    matchStatus: match.status,
+    innings: inningsScores,
+    target: firstInnings.runs + 1,
     balls
   });
 });
@@ -228,7 +325,7 @@ app.post('/api/matches/:id/predictions', requireAuth, async (q, r) => {
 
   const s = z.object({
     innings: z.number().int().min(1).max(2),
-    over: z.number().int().min(0),
+    over: z.number().int().min(0).max(19),
     bucket: z.enum(['0-5', '6-10', '11+'])
   }).safeParse(q.body);
 
@@ -239,6 +336,51 @@ app.post('/api/matches/:id/predictions', requireAuth, async (q, r) => {
   }
 
   try {
+    const match = await db.match.findUnique({
+      where: { id: matchId }
+    });
+
+    if (!match) {
+      return r.status(404).json({
+        error: 'Match not found'
+      });
+    }
+
+    if (match.status === 'COMPLETED') {
+      return r.status(409).json({
+        error: 'Predictions are closed because the match has finished.'
+      });
+    }
+
+    const firstInningsBalls = await db.ball.findMany({
+      where: {
+        matchId,
+        innings: 1
+      },
+      select: {
+        legal: true,
+        wickets: true
+      }
+    });
+
+    const firstLegal = firstInningsBalls.filter(
+      ball => ball.legal
+    ).length;
+
+    const firstWickets = firstInningsBalls.reduce(
+      (total, ball) => total + ball.wickets,
+      0
+    );
+
+    const activeInnings =
+      firstLegal >= 120 || firstWickets >= 10 ? 2 : 1;
+
+    if (s.data.innings !== activeInnings) {
+      return r.status(409).json({
+        error: `Predictions are currently open for innings ${activeInnings}.`
+      });
+    }
+
     const current = await db.ball.findFirst({
       where: {
         matchId,
@@ -257,7 +399,7 @@ app.post('/api/matches/:id/predictions', requireAuth, async (q, r) => {
       });
     }
 
-    const p = await db.prediction.create({
+    const prediction = await db.prediction.create({
       data: {
         userId: req.user!.id,
         matchId,
@@ -272,7 +414,9 @@ app.post('/api/matches/:id/predictions', requireAuth, async (q, r) => {
       }
     });
 
-    r.status(201).json({ prediction: p });
+    return r.status(201).json({
+      prediction
+    });
 
   } catch (e) {
     if ((e as any).code === 'P2002') {
@@ -283,7 +427,7 @@ app.post('/api/matches/:id/predictions', requireAuth, async (q, r) => {
 
     console.error('PREDICTION ERROR:', e);
 
-    r.status(500).json({
+    return r.status(500).json({
       error: 'Could not save prediction'
     });
   }
@@ -372,7 +516,7 @@ app.post('/api/matches/:id/chat', requireAuth, async (q, r) => {
     });
   }
 
-  const m = await db.chatMessage.create({
+  const message = await db.chatMessage.create({
     data: {
       matchId,
       userId: req.user!.id,
@@ -383,9 +527,9 @@ app.post('/api/matches/:id/chat', requireAuth, async (q, r) => {
     }
   });
 
-  io.to(`chat:${matchId}`).emit('chat', m);
+  io.to(`chat:${matchId}`).emit('chat', message);
 
-  r.status(201).json({ message: m });
+  r.status(201).json({ message });
 });
 
 // AI MATCH ASSISTANT
@@ -404,7 +548,6 @@ app.post('/api/matches/:id/ask', async (q, r) => {
 
   const question = s.data.question.toLowerCase();
 
-  // Reject unsupported future-result questions before checking score keywords.
   const unsupportedPatterns = [
     /\b(who will win|which team will win|winner|winning team)\b/i,
     /\b(predict|prediction|predicting|forecast)\b/i,
@@ -420,10 +563,15 @@ app.post('/api/matches/:id/ask', async (q, r) => {
     });
   }
 
-  const balls = await db.ball.findMany({
-    where: { matchId },
-    orderBy: { seq: 'asc' }
-  });
+  const [match, balls] = await Promise.all([
+    db.match.findUnique({
+      where: { id: matchId }
+    }),
+    db.ball.findMany({
+      where: { matchId },
+      orderBy: { seq: 'asc' }
+    })
+  ]);
 
   if (!balls.length) {
     return r.json({
@@ -434,14 +582,13 @@ app.post('/api/matches/:id/ask', async (q, r) => {
   let answer =
     'I can answer questions about the current score, total runs, wickets, overs and top scorer from recorded deliveries. I cannot reliably answer that question from the available data.';
 
-  // TOP SCORER
   if (/top scorer|most runs|highest run/.test(question)) {
     const totals = new Map<string, number>();
 
-    balls.forEach(b => {
+    balls.forEach(ball => {
       totals.set(
-        b.batter,
-        (totals.get(b.batter) || 0) + b.runs
+        ball.batter,
+        (totals.get(ball.batter) || 0) + ball.runs
       );
     });
 
@@ -451,30 +598,60 @@ app.post('/api/matches/:id/ask', async (q, r) => {
       ? `${top[0]} is the top scorer with ${top[1]} runs in the recorded deliveries.`
       : 'No batter runs have been recorded yet.';
 
-  // TOTAL SCORE
   } else if (/score|how many runs|total runs/.test(question)) {
-    const n = balls.reduce((a, b) => a + b.runs + b.extras, 0);
-    answer = `The recorded team total is ${n} runs.`;
+    const inningsOne = balls
+      .filter(ball => ball.innings === 1)
+      .reduce((total, ball) => total + ball.runs + ball.extras, 0);
 
-  // WICKETS
+    const inningsTwo = balls
+      .filter(ball => ball.innings === 2)
+      .reduce((total, ball) => total + ball.runs + ball.extras, 0);
+
+    answer = `First innings: ${inningsOne} runs. Second innings: ${inningsTwo} runs.`;
+
   } else if (/wicket/.test(question)) {
-    const n = balls.reduce((a, b) => a + b.wickets, 0);
-    answer = `${n} wicket(s) have fallen in the recorded deliveries.`;
+    const inningsOne = balls
+      .filter(ball => ball.innings === 1)
+      .reduce((total, ball) => total + ball.wickets, 0);
 
-  // OVERS
+    const inningsTwo = balls
+      .filter(ball => ball.innings === 2)
+      .reduce((total, ball) => total + ball.wickets, 0);
+
+    answer = `First innings: ${inningsOne} wickets. Second innings: ${inningsTwo} wickets.`;
+
   } else if (/over|overs/.test(question)) {
-    const n = balls.filter(b => b.legal).length;
-    answer = `${Math.floor(n / 6)}.${n % 6} overs have been completed (legal balls only).`;
+    const inningsOne = balls.filter(
+      ball => ball.innings === 1 && ball.legal
+    ).length;
+
+    const inningsTwo = balls.filter(
+      ball => ball.innings === 2 && ball.legal
+    ).length;
+
+    answer =
+      `First innings: ${Math.floor(inningsOne / 6)}.${inningsOne % 6} overs. ` +
+      `Second innings: ${Math.floor(inningsTwo / 6)}.${inningsTwo % 6} overs.`;
   }
 
-  r.json({ answer });
+  r.json({
+    answer,
+    matchStatus: match?.status ?? 'UNKNOWN'
+  });
 });
 
 // ADMIN SIMULATE
 app.post('/api/matches/:id/simulate', requireAuth, requireAdmin, async (q, r) => {
   const matchId = getMatchId(q.params.id);
-  const b = await addBall(matchId);
-  r.json({ ball: b });
+  const ball = await addBall(matchId);
+
+  if (!ball) {
+    return r.status(409).json({
+      error: 'The match has already finished or does not exist.'
+    });
+  }
+
+  r.json({ ball });
 });
 
 // WEBSOCKET RECONNECT HANDLING
@@ -516,8 +693,8 @@ io.on('connection', async (socket) => {
       orderBy: { seq: 'asc' }
     });
 
-    for (const b of missed) {
-      socket.emit('ball', { type: 'ball', ...b });
+    for (const ball of missed) {
+      socket.emit('ball', { type: 'ball', ...ball });
     }
 
     const last = missed.length > 0
@@ -526,13 +703,15 @@ io.on('connection', async (socket) => {
 
     client.pending.sort((a, b) => a.seq - b.seq);
 
-    for (const b of client.pending) {
-      if (b.seq > last) socket.emit('ball', b);
+    for (const ball of client.pending) {
+      if (ball.seq > last) {
+        socket.emit('ball', ball);
+      }
     }
 
     client.since = Math.max(
       last,
-      ...client.pending.map(b => b.seq)
+      ...client.pending.map(ball => ball.seq)
     );
 
     client.replaying = false;
@@ -548,7 +727,7 @@ io.on('connection', async (socket) => {
     client.replaying = false;
   }
 
-  // Protect replay requests against abuse.
+  // PROTECT REPLAY REQUESTS AGAINST ABUSE
   let syncWindowStartedAt = Date.now();
   let syncRequestsInWindow = 0;
 
@@ -590,11 +769,13 @@ io.on('connection', async (socket) => {
         take: 500
       });
 
-      missed.forEach(b => {
-        socket.emit('ball', { type: 'ball', ...b });
+      missed.forEach(ball => {
+        socket.emit('ball', { type: 'ball', ...ball });
       });
+
     } catch (e) {
       console.error('SYNC ERROR:', e);
+
       socket.emit('socket_error', {
         message: 'Could not synchronize match history.'
       });
@@ -608,70 +789,223 @@ io.on('connection', async (socket) => {
 
 // ADD BALL AND BROADCAST
 async function addBall(matchId: string) {
-  // Serialize delivery creation for this match across API instances.
-  const saved = await db.$transaction(async (tx) => {
+  // Serialize delivery creation across API instances.
+  const result = await db.$transaction(async tx => {
     await tx.$executeRaw`
       SELECT pg_advisory_xact_lock(
         hashtextextended(${matchId}, 0)
       )
     `;
 
+    const match = await tx.match.findUnique({
+      where: { id: matchId }
+    });
+
+    if (!match || match.status === 'COMPLETED') {
+      return null;
+    }
+
     const latest = await tx.ball.findFirst({
       where: { matchId },
       orderBy: { seq: 'desc' }
     });
 
-    const seq = (latest?.seq || 0) + 1;
-    const legal = Math.random() > 0.12;
+    let innings = latest?.innings ?? 1;
 
-    const runs = [0, 0, 1, 1, 1, 2, 3, 4, 6][
-      Math.floor(Math.random() * 9)
-    ];
-
-    const wicket = Math.random() < 0.035;
-
-    const legalBefore = await tx.ball.count({
-      where: { matchId, legal: true }
+    let inningsBalls = await tx.ball.findMany({
+      where: {
+        matchId,
+        innings
+      },
+      select: {
+        legal: true,
+        runs: true,
+        extras: true,
+        wickets: true
+      }
     });
 
+    let legalBefore = inningsBalls.filter(
+      ball => ball.legal
+    ).length;
+
+    let wicketsBefore = inningsBalls.reduce(
+      (total, ball) => total + ball.wickets,
+      0
+    );
+
+    // FIX: Allow the second innings to start with zero runs.
+    let inningsRunsBefore = inningsBalls.reduce(
+      (total, ball) => total + ball.runs + ball.extras,
+      0
+    );
+
+    // FIRST INNINGS COMPLETED: SWITCH TO SECOND INNINGS.
+    if (
+      innings === 1 &&
+      (legalBefore >= 120 || wicketsBefore >= 10)
+    ) {
+      innings = 2;
+      inningsBalls = [];
+      legalBefore = 0;
+      wicketsBefore = 0;
+      inningsRunsBefore = 0;
+    }
+
+    const seq = (latest?.seq || 0) + 1;
+
+    const legal = Math.random() > 0.12;
+
+    const possibleRuns = [0, 0, 1, 1, 1, 2, 3, 4, 6];
+
+    const runs = possibleRuns[
+      Math.floor(Math.random() * possibleRuns.length)
+    ];
+
+    const wicket =
+      legal &&
+      wicketsBefore < 9 &&
+      Math.random() < 0.035;
+
     const over = Math.floor(legalBefore / 6);
-    const ball = legalBefore % 6 + 1;
+    const ball = (legalBefore % 6) + 1;
 
-    const data = {
-      matchId,
-      seq,
-      innings: 1,
-      over,
-      ball,
-      legal,
-      batter: ['R Sharma', 'V Kohli', 'S Gill', 'S Iyer'][
-        Math.floor(Math.random() * 4)
-      ],
-      bowler: ['P Cummins', 'M Starc', 'J Hazlewood'][
-        Math.floor(Math.random() * 3)
-      ],
-      runs: wicket ? 0 : runs,
-      extras: legal ? 0 : 1,
-      wickets: wicket ? 1 : 0,
-      kind: wicket
-        ? 'WICKET'
-        : !legal
-          ? 'WIDE'
-          : runs === 6
-            ? 'SIX'
-            : runs === 4
-              ? 'FOUR'
-              : 'RUN'
+    const indiaBatters = [
+      'R Sharma',
+      'V Kohli',
+      'S Gill',
+      'S Iyer'
+    ];
+
+    const australiaBatters = [
+      'T Head',
+      'M Marsh',
+      'G Maxwell',
+      'T David'
+    ];
+
+    const indiaBowlers = [
+      'J Bumrah',
+      'A Singh',
+      'K Yadav'
+    ];
+
+    const australiaBowlers = [
+      'P Cummins',
+      'M Starc',
+      'J Hazlewood'
+    ];
+
+    const batters =
+      innings === 1 ? indiaBatters : australiaBatters;
+
+    const bowlers =
+      innings === 1 ? australiaBowlers : indiaBowlers;
+
+    const batter =
+      batters[Math.floor(Math.random() * batters.length)];
+
+    const bowler =
+      bowlers[Math.floor(Math.random() * bowlers.length)];
+
+    const deliveryRuns = wicket || !legal ? 0 : runs;
+    const extras = legal ? 0 : 1;
+
+    const saved = await tx.ball.create({
+      data: {
+        matchId,
+        seq,
+        innings,
+        over,
+        ball,
+        legal,
+        batter,
+        bowler,
+        runs: deliveryRuns,
+        extras,
+        wickets: wicket ? 1 : 0,
+        kind: wicket
+          ? 'WICKET'
+          : !legal
+            ? 'WIDE'
+            : runs === 6
+              ? 'SIX'
+              : runs === 4
+                ? 'FOUR'
+                : 'RUN'
+      }
+    });
+
+    const legalAfter = legalBefore + (legal ? 1 : 0);
+    const wicketsAfter = wicketsBefore + (wicket ? 1 : 0);
+
+    const runsAfter =
+      inningsRunsBefore + deliveryRuns + extras;
+
+    let targetReached = false;
+
+    if (innings === 2) {
+      const firstInningsBalls = await tx.ball.findMany({
+        where: {
+          matchId,
+          innings: 1
+        },
+        select: {
+          runs: true,
+          extras: true
+        }
+      });
+
+      const firstInningsRuns = firstInningsBalls.reduce(
+        (total, item) => total + item.runs + item.extras,
+        0
+      );
+
+      targetReached = runsAfter >= firstInningsRuns + 1;
+    }
+
+    const inningsFinished =
+      legalAfter >= 120 ||
+      wicketsAfter >= 10 ||
+      targetReached;
+
+    const matchStatus =
+      innings === 2 && inningsFinished
+        ? 'COMPLETED'
+        : 'LIVE';
+
+    if (matchStatus === 'COMPLETED') {
+      await tx.match.update({
+        where: { id: matchId },
+        data: { status: 'COMPLETED' }
+      });
+    }
+
+    return {
+      ball: saved,
+      inningsFinished,
+      matchStatus
     };
-
-    return tx.ball.create({ data });
   });
+
+  if (!result) {
+    return null;
+  }
+
+  const {
+    ball: saved,
+    inningsFinished,
+    matchStatus
+  } = result;
 
   const payload = {
     type: 'ball',
-    ...saved
+    ...saved,
+    inningsFinished,
+    matchStatus
   };
 
+  // BROADCAST TO LIVE CLIENTS
   for (const client of liveClients.values()) {
     if (client.matchId !== matchId) continue;
 
@@ -683,7 +1017,7 @@ async function addBall(matchId: string) {
     }
   }
 
-  // Generate commentary after saving the ball.
+  // GENERATE AI COMMENTARY
   void makeCommentary(saved)
     .then(async commentary => {
       await db.ball.update({
@@ -706,47 +1040,13 @@ async function addBall(matchId: string) {
       console.error('Commentary generation failed:', e);
     });
 
-  // Calculate prediction points after the over finishes.
-  // Use the delivery's actual innings instead of hardcoding innings 1.
-  if (saved.legal && saved.ball === 6) {
-    const overBalls = await db.ball.findMany({
-      where: {
-        matchId,
-        innings: saved.innings,
-        over: saved.over
-      },
-      orderBy: { seq: 'asc' }
-    });
-
-    const total = overBalls.reduce(
-      (n, x) => n + x.runs + x.extras,
-      0
+  // SCORE PREDICTIONS WHEN THE OVER OR INNINGS FINISHES.
+  if ((saved.ball === 6 && saved.legal) || inningsFinished) {
+    await scorePredictionsForOver(
+      matchId,
+      saved.innings,
+      saved.over
     );
-
-    const actual = bucketFor(total);
-
-    const preds = await db.prediction.findMany({
-      where: {
-        matchId,
-        innings: saved.innings,
-        over: saved.over,
-        scored: false
-      }
-    });
-
-    for (const p of preds) {
-      const d = Math.abs(
-        bucketValue(p.bucket) - bucketValue(actual)
-      );
-
-      await db.prediction.update({
-        where: { id: p.id },
-        data: {
-          points: d === 0 ? 10 : d === 1 ? 3 : 0,
-          scored: true
-        }
-      });
-    }
   }
 
   return payload;
