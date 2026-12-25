@@ -404,6 +404,22 @@ app.post('/api/matches/:id/ask', async (q, r) => {
 
   const question = s.data.question.toLowerCase();
 
+  // Reject unsupported future-result questions before checking score keywords.
+  const unsupportedPatterns = [
+    /\b(who will win|which team will win|winner|winning team)\b/i,
+    /\b(predict|prediction|predicting|forecast)\b/i,
+    /\b(tomorrow|future|upcoming result|next match result)\b/i,
+    /\b(exact final score|final score|winning score)\b/i,
+    /\bwill\s+\w+\s+win\b/i,
+    /\bwho is going to win\b/i
+  ];
+
+  if (unsupportedPatterns.some(pattern => pattern.test(question))) {
+    return r.json({
+      answer: 'I cannot predict future match results, winners or exact final scores. I can only answer questions using recorded match data.'
+    });
+  }
+
   const balls = await db.ball.findMany({
     where: { matchId },
     orderBy: { seq: 'asc' }
@@ -418,6 +434,7 @@ app.post('/api/matches/:id/ask', async (q, r) => {
   let answer =
     'I can answer questions about the current score, total runs, wickets, overs and top scorer from recorded deliveries. I cannot reliably answer that question from the available data.';
 
+  // TOP SCORER
   if (/top scorer|most runs|highest run/.test(question)) {
     const totals = new Map<string, number>();
 
@@ -434,14 +451,17 @@ app.post('/api/matches/:id/ask', async (q, r) => {
       ? `${top[0]} is the top scorer with ${top[1]} runs in the recorded deliveries.`
       : 'No batter runs have been recorded yet.';
 
+  // TOTAL SCORE
   } else if (/score|how many runs|total runs/.test(question)) {
     const n = balls.reduce((a, b) => a + b.runs + b.extras, 0);
     answer = `The recorded team total is ${n} runs.`;
 
+  // WICKETS
   } else if (/wicket/.test(question)) {
     const n = balls.reduce((a, b) => a + b.wickets, 0);
     answer = `${n} wicket(s) have fallen in the recorded deliveries.`;
 
+  // OVERS
   } else if (/over|overs/.test(question)) {
     const n = balls.filter(b => b.legal).length;
     answer = `${Math.floor(n / 6)}.${n % 6} overs have been completed (legal balls only).`;
