@@ -606,55 +606,64 @@ io.on('connection', async (socket) => {
 
 // ADD BALL AND BROADCAST
 async function addBall(matchId: string) {
-  const latest = await db.ball.findFirst({
-    where: { matchId },
-    orderBy: { seq: 'desc' }
+  // Serialize delivery creation for this match across API instances.
+  const saved = await db.$transaction(async (tx) => {
+    await tx.$executeRaw`
+      SELECT pg_advisory_xact_lock(
+        hashtextextended(${matchId}, 0)
+      )
+    `;
+
+    const latest = await tx.ball.findFirst({
+      where: { matchId },
+      orderBy: { seq: 'desc' }
+    });
+
+    const seq = (latest?.seq || 0) + 1;
+    const legal = Math.random() > 0.12;
+
+    const runs = [0, 0, 1, 1, 1, 2, 3, 4, 6][
+      Math.floor(Math.random() * 9)
+    ];
+
+    const wicket = Math.random() < 0.035;
+
+    const legalBefore = await tx.ball.count({
+      where: { matchId, legal: true }
+    });
+
+    const over = Math.floor(legalBefore / 6);
+    const ball = legalBefore % 6 + 1;
+
+    const data = {
+      matchId,
+      seq,
+      innings: 1,
+      over,
+      ball,
+      legal,
+      batter: ['R Sharma', 'V Kohli', 'S Gill', 'S Iyer'][
+        Math.floor(Math.random() * 4)
+      ],
+      bowler: ['P Cummins', 'M Starc', 'J Hazlewood'][
+        Math.floor(Math.random() * 3)
+      ],
+      runs: wicket ? 0 : runs,
+      extras: legal ? 0 : 1,
+      wickets: wicket ? 1 : 0,
+      kind: wicket
+        ? 'WICKET'
+        : !legal
+          ? 'WIDE'
+          : runs === 6
+            ? 'SIX'
+            : runs === 4
+              ? 'FOUR'
+              : 'RUN'
+    };
+
+    return tx.ball.create({ data });
   });
-
-  const seq = (latest?.seq || 0) + 1;
-  const legal = Math.random() > 0.12;
-
-  const runs = [0, 0, 1, 1, 1, 2, 3, 4, 6][
-    Math.floor(Math.random() * 9)
-  ];
-
-  const wicket = Math.random() < 0.035;
-
-  const legalBefore = await db.ball.count({
-    where: { matchId, legal: true }
-  });
-
-  const over = Math.floor(legalBefore / 6);
-  const ball = legalBefore % 6 + 1;
-
-  const data = {
-    matchId,
-    seq,
-    innings: 1,
-    over,
-    ball,
-    legal,
-    batter: ['R Sharma', 'V Kohli', 'S Gill', 'S Iyer'][
-      Math.floor(Math.random() * 4)
-    ],
-    bowler: ['P Cummins', 'M Starc', 'J Hazlewood'][
-      Math.floor(Math.random() * 3)
-    ],
-    runs: wicket ? 0 : runs,
-    extras: legal ? 0 : 1,
-    wickets: wicket ? 1 : 0,
-    kind: wicket
-      ? 'WICKET'
-      : !legal
-        ? 'WIDE'
-        : runs === 6
-          ? 'SIX'
-          : runs === 4
-            ? 'FOUR'
-            : 'RUN'
-  };
-
-  const saved = await db.ball.create({ data });
 
   const payload = {
     type: 'ball',
@@ -696,12 +705,12 @@ async function addBall(matchId: string) {
     });
 
   // Calculate prediction points after the over finishes.
-  if (legal && ball === 6) {
+  if (saved.legal && saved.ball === 6) {
     const overBalls = await db.ball.findMany({
       where: {
         matchId,
         innings: 1,
-        over
+        over: saved.over
       },
       orderBy: { seq: 'asc' }
     });
@@ -717,7 +726,7 @@ async function addBall(matchId: string) {
       where: {
         matchId,
         innings: 1,
-        over,
+        over: saved.over,
         scored: false
       }
     });
