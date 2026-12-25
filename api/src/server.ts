@@ -28,12 +28,24 @@ app.use(cors({
 
 app.use(express.json({ limit: '20kb' }));
 
+// General API rate limiting
 app.use('/api', rateLimit({
   windowMs: 60_000,
   limit: 180,
   standardHeaders: true,
   legacyHeaders: false
 }));
+
+// Dedicated login protection: 10 attempts per 15 minutes per IP.
+const loginLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 10,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    error: 'Too many login attempts. Please try again after 15 minutes.'
+  }
+});
 
 const io = new Server(server, {
   path: '/ws',
@@ -124,7 +136,7 @@ app.post('/api/auth/signup', async (q, r) => {
 });
 
 // LOGIN
-app.post('/api/auth/login', async (q, r) => {
+app.post('/api/auth/login', loginLimiter, async (q, r) => {
   const s = z.object({
     email: z.string().email(),
     password: z.string().min(1)
@@ -227,7 +239,6 @@ app.post('/api/matches/:id/predictions', requireAuth, async (q, r) => {
   }
 
   try {
-    // Find the latest delivery recorded for this innings.
     const current = await db.ball.findFirst({
       where: {
         matchId,
@@ -236,8 +247,6 @@ app.post('/api/matches/:id/predictions', requireAuth, async (q, r) => {
       orderBy: { seq: 'desc' }
     });
 
-    // Before the first delivery, over 0 is available.
-    // Once an over starts, only the following over is available.
     const expectedOver = (current?.over ?? -1) + 1;
 
     if (s.data.over !== expectedOver) {
@@ -517,18 +526,57 @@ io.on('connection', async (socket) => {
     client.replaying = false;
   }
 
-  socket.on('request_sync', async (lastSeq: number) => {
-    const missed = await db.ball.findMany({
-      where: {
-        matchId,
-        seq: { gt: Math.max(0, Number(lastSeq) || 0) }
-      },
-      orderBy: { seq: 'asc' }
-    });
+  // Protect replay requests against abuse.
+  let syncWindowStartedAt = Date.now();
+  let syncRequestsInWindow = 0;
 
-    missed.forEach(b => {
-      socket.emit('ball', { type: 'ball', ...b });
-    });
+  socket.on('request_sync', async (lastSeq: unknown) => {
+    const now = Date.now();
+
+    if (now - syncWindowStartedAt >= 10_000) {
+      syncWindowStartedAt = now;
+      syncRequestsInWindow = 0;
+    }
+
+    syncRequestsInWindow += 1;
+
+    if (syncRequestsInWindow > 10) {
+      socket.emit('socket_error', {
+        message: 'Too many sync requests. Please wait before trying again.'
+      });
+      return;
+    }
+
+    if (
+      typeof lastSeq !== 'number' ||
+      !Number.isSafeInteger(lastSeq) ||
+      lastSeq < 0
+    ) {
+      socket.emit('socket_error', {
+        message: 'Invalid sync sequence number.'
+      });
+      return;
+    }
+
+    try {
+      const missed = await db.ball.findMany({
+        where: {
+          matchId,
+          seq: { gt: lastSeq }
+        },
+        orderBy: { seq: 'asc' },
+        take: 500
+      });
+
+      missed.forEach(b => {
+        socket.emit('ball', { type: 'ball', ...b });
+      });
+    } catch (e) {
+      console.error('SYNC ERROR:', e);
+      socket.emit('socket_error', {
+        message: 'Could not synchronize match history.'
+      });
+    }
   });
 
   socket.on('disconnect', () => {
