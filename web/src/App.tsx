@@ -121,7 +121,7 @@ export default function App() {
         if (stopped) return;
 
         const initial: Ball[] = response.data.balls;
-        last = initial.at(-1)?.seq || 0;
+        last = initial.length > 0 ? initial[initial.length - 1].seq : 0;
 
         setBalls(initial.slice(-40));
 
@@ -201,7 +201,7 @@ export default function App() {
 
   // Calculate runs in the current over.
   const overRuns = useMemo(() => {
-    const currentOver = balls.at(-1)?.over ?? 0;
+    const currentOver = balls.length > 0 ? balls[balls.length - 1].over : 0;
 
     return balls
       .filter((ball) => ball.over === currentOver)
