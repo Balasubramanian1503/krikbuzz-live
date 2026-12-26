@@ -1,8 +1,18 @@
 
 const blocked = [
+  // Abusive language
   /\b(fuck|shit|bitch|asshole|cunt)\b/i,
   /\b(stupid|idiot|moron|dumb)\b/i,
+
+  // Harassment
   /\b(hate you|you are useless|you are worthless)\b/i,
+
+  // Direct threats
+  /\b(i|i will|i'll|im going to|i am going to)\s+(kill|hurt|attack|beat|stab|shoot)\s+(you|him|her|them)\b/i,
+  /\b(kill|hurt|attack|beat|stab|shoot)\s+(you|him|her|them)\b/i,
+  /\b(death threat|threaten to kill|going to murder)\b/i,
+
+  // Repeated character spam
   /(.)\1{7,}/i
 ];
 
@@ -63,6 +73,8 @@ export async function moderate(text: string): Promise<boolean> {
     .replace(/\s+/g, ' ')
     .trim();
 
+  // Deterministic moderation runs before the optional AI check.
+  // Never allow a known blocked message just because AI is unavailable.
   if (blocked.some(pattern => pattern.test(normalized))) {
     return false;
   }

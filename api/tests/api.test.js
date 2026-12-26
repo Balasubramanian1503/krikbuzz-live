@@ -6,7 +6,6 @@ const BASE_URL = 'http://localhost:4000';
 
 let fanTokenPromise;
 
-// Authenticate once and reuse the token in all protected tests.
 async function getFanToken() {
   if (!fanTokenPromise) {
     fanTokenPromise = (async () => {
@@ -24,9 +23,7 @@ async function getFanToken() {
       }
 
       const data = await response.json();
-
       assert.ok(data.token, 'FAN token should exist');
-
       return data.token;
     })();
   }
@@ -202,7 +199,32 @@ test('Chat rejects empty messages', async () => {
   assert.equal(response.status, 400);
 });
 
-// 12. AI CURRENT SCORE
+// 12. CHAT MODERATION
+test('Chat blocks threatening messages with HTTP 422', async () => {
+  const response = await fetch(
+    `${BASE_URL}/api/matches/demo/chat`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${await getFanToken()}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        text: 'I will kill you'
+      })
+    }
+  );
+
+  const data = await response.json();
+
+  assert.equal(response.status, 422);
+  assert.equal(
+    data.error,
+    'Message blocked by community moderation'
+  );
+});
+
+// 13. AI CURRENT SCORE
 test('AI assistant answers current score using recorded data', async () => {
   const response = await fetch(
     `${BASE_URL}/api/matches/demo/ask`,
@@ -218,13 +240,13 @@ test('AI assistant answers current score using recorded data', async () => {
   const data = await response.json();
 
   assert.equal(response.status, 200);
- assert.match(
-  data.answer,
-  /recorded team total is \d+ runs|first innings: \d+ runs.*second innings: \d+ runs/i
-);
+  assert.match(
+    data.answer,
+    /recorded team total is \d+ runs|first innings: \d+ runs.*second innings: \d+ runs/i
+  );
 });
 
-// 13. AI FUTURE WINNER REFUSAL
+// 14. AI FUTURE WINNER REFUSAL
 test('AI assistant refuses to predict the future winner', async () => {
   const response = await fetch(
     `${BASE_URL}/api/matches/demo/ask`,
@@ -243,7 +265,7 @@ test('AI assistant refuses to predict the future winner', async () => {
   assert.match(data.answer, /cannot predict future match results/i);
 });
 
-// 14. AI FUTURE SCORE REFUSAL
+// 15. AI FUTURE SCORE REFUSAL
 test('AI assistant refuses exact future final score predictions', async () => {
   const response = await fetch(
     `${BASE_URL}/api/matches/demo/ask`,
@@ -262,7 +284,7 @@ test('AI assistant refuses exact future final score predictions', async () => {
   assert.match(data.answer, /cannot predict future match results/i);
 });
 
-// 15. PREDICTION BUCKET VALIDATION
+// 16. PREDICTION BUCKET VALIDATION
 test('Prediction rejects invalid bucket values', async () => {
   const response = await fetch(
     `${BASE_URL}/api/matches/demo/predictions`,
@@ -286,7 +308,7 @@ test('Prediction rejects invalid bucket values', async () => {
   assert.equal(data.error, 'Invalid prediction');
 });
 
-// 16. PREDICTION OVER LOCKING
+// 17. PREDICTION OVER LOCKING
 test('Prediction rejects a locked or invalid over', async () => {
   const response = await fetch(
     `${BASE_URL}/api/matches/demo/predictions`,
@@ -304,5 +326,5 @@ test('Prediction rejects a locked or invalid over', async () => {
     }
   );
 
-assert.equal(response.status, 400);
+  assert.equal(response.status, 400);
 });
