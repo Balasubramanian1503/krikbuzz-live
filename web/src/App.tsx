@@ -26,6 +26,7 @@ type User = {
 
 type Ball = {
   seq: number;
+  cycle: number;
   innings: number;
   over: number;
   ball: number;
@@ -60,6 +61,7 @@ type Scoreboard = {
   currentInnings: number;
   matchStatus: string;
   target: number;
+  currentCycle: number;
 };
 
 const emptyInnings = (innings: number): InningsScore => ({
@@ -76,7 +78,8 @@ const emptyScoreboard: Scoreboard = {
   innings: [emptyInnings(1), emptyInnings(2)],
   currentInnings: 1,
   matchStatus: 'LIVE',
-  target: 1
+  target: 1,
+  currentCycle: 1
 };
 
 export default function App() {
@@ -138,10 +141,17 @@ export default function App() {
           innings: inningsScores,
           currentInnings,
           matchStatus: data.matchStatus || 'LIVE',
-          target: data.target || inningsScores[0].runs + 1
+          target: data.target || inningsScores[0].runs + 1,
+          currentCycle: data.currentCycle || 1
         });
 
-        setBalls((data.balls || []).slice(-40));
+        const activeCycle = data.currentCycle || 1;
+
+        setBalls(
+          (data.balls || [])
+            .filter((ball: Ball) => (ball.cycle || 1) === activeCycle)
+            .slice(-40)
+        );
       })
       .catch(() => {});
 
@@ -172,17 +182,31 @@ export default function App() {
 
     const connect = async () => {
       try {
-        const response = await api.get('/matches/demo/balls?since=0');
+        const [ballsResponse, scoreResponse] = await Promise.all([
+          api.get('/matches/demo/balls?since=0'),
+          api.get('/matches/demo/score')
+        ]);
 
         if (stopped) return;
 
-        const initial: Ball[] = response.data.balls || [];
+        const allBalls: Ball[] = ballsResponse.data.balls || [];
+        const activeCycle = scoreResponse.data.currentCycle || 1;
 
-        last = initial.length > 0
-          ? initial[initial.length - 1].seq
+        // Keep the global sequence cursor, but show only the active cycle.
+        last = allBalls.length > 0
+          ? allBalls[allBalls.length - 1].seq
           : 0;
 
-        setBalls(initial.slice(-40));
+        setBalls(
+          allBalls
+            .filter((ball) => (ball.cycle || 1) === activeCycle)
+            .slice(-40)
+        );
+
+        setScore((previous) => ({
+          ...previous,
+          currentCycle: activeCycle
+        }));
 
         s = io(socketUrl, {
           path: '/ws',
@@ -196,6 +220,29 @@ export default function App() {
         s.on('connect', () => setConnected(true));
         s.on('disconnect', () => setConnected(false));
 
+        // HANDLE A NEW AUTOMATIC DEMO CYCLE
+        s.on('cycleStarted', (event: { cycle: number }) => {
+          // Reset current display without deleting database history.
+          setBalls([]);
+          setPrediction('');
+          setAnswer('');
+
+          setScore({
+            ...emptyScoreboard,
+            currentCycle: event.cycle || 1
+          });
+
+          // Refresh leaderboard for the new cycle.
+          api.get('/matches/demo/leaderboard')
+            .then((response) => {
+              setLeaderboard(response.data.leaderboard || []);
+            })
+            .catch(() => setLeaderboard([]));
+
+          notify('A new demo match has started!');
+        });
+
+        // UPDATE AI COMMENTARY
         s.on('commentary', (commentary: any) => {
           setBalls((previous) =>
             previous.map((ball) =>
@@ -206,6 +253,7 @@ export default function App() {
           );
         });
 
+        // RECEIVE NEW BALL
         s.on('ball', (ball: Ball) => {
           if (ball.seq <= last) return;
 
@@ -228,6 +276,7 @@ export default function App() {
 
               const runs = oldScore.runs + ball.runs + ball.extras;
               const wickets = oldScore.wickets + ball.wickets;
+
               const legalBalls =
                 oldScore.legalBalls + (ball.legal ? 1 : 0);
 
@@ -243,7 +292,7 @@ export default function App() {
               };
             });
 
-            // Move the display to innings two as soon as innings one ends.
+            // Move to innings two when innings one ends.
             const currentInnings =
               ball.inningsFinished && ball.innings === 1
                 ? 2
@@ -256,11 +305,13 @@ export default function App() {
               innings: inningsScores,
               currentInnings,
               matchStatus: ball.matchStatus || previous.matchStatus,
-              target: inningsScores[0].runs + 1
+              target: inningsScores[0].runs + 1,
+              currentCycle: ball.cycle || previous.currentCycle
             };
           });
         });
 
+        // RECEIVE CHAT MESSAGES
         s.on('chat', (message: any) => {
           setChat((previous) =>
             [...previous, message].slice(-60)

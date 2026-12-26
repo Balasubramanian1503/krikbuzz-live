@@ -30,43 +30,46 @@ model User {
 }
 
 model Match {
-  id        String        @id
-  title     String
-  teamA     String
-  teamB     String
-  status    String        @default("LIVE")
-  createdAt DateTime      @default(now())
-  balls     Ball[]
-  predictions Prediction[]
-  messages  ChatMessage[]
+  id           String        @id
+  title        String
+  teamA        String
+  teamB        String
+  status       String        @default("LIVE")
+  currentCycle Int           @default(1)
+  createdAt    DateTime      @default(now())
+  balls        Ball[]
+  predictions  Prediction[]
+  messages     ChatMessage[]
 }
 
 model Ball {
-  id          String   @id @default(cuid())
-  matchId     String
-  seq         Int
-  innings     Int
-  over        Int
-  ball        Int
-  legal       Boolean
-  batter      String
-  bowler      String
-  runs        Int
-  extras      Int      @default(0)
-  wickets     Int      @default(0)
-  kind        String
-  commentary  String?
-  createdAt   DateTime @default(now())
-  match       Match    @relation(fields: [matchId], references: [id], onDelete: Cascade)
+  id         String   @id @default(cuid())
+  matchId    String
+  seq        Int
+  cycle      Int      @default(1)
+  innings    Int
+  over       Int
+  ball       Int
+  legal      Boolean
+  batter     String
+  bowler     String
+  runs       Int
+  extras     Int      @default(0)
+  wickets    Int      @default(0)
+  kind       String
+  commentary String?
+  createdAt  DateTime @default(now())
+  match      Match    @relation(fields: [matchId], references: [id], onDelete: Cascade)
 
   @@unique([matchId, seq])
-  @@index([matchId, innings, over])
+  @@index([matchId, cycle, innings, over])
 }
 
 model Prediction {
   id        String           @id @default(cuid())
   userId    String
   matchId   String
+  cycle     Int              @default(1)
   innings   Int
   over      Int
   bucket    PredictionBucket
@@ -76,8 +79,8 @@ model Prediction {
   user      User             @relation(fields: [userId], references: [id], onDelete: Cascade)
   match     Match            @relation(fields: [matchId], references: [id], onDelete: Cascade)
 
-  @@unique([userId, matchId, innings, over])
-  @@index([matchId, points])
+  @@unique([userId, matchId, cycle, innings, over])
+  @@index([matchId, cycle, points])
 }
 
 model ChatMessage {

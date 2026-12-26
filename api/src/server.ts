@@ -1,3 +1,4 @@
+
 import 'dotenv/config';
 import express from 'express';
 import http from 'node:http';
@@ -83,12 +84,14 @@ const bucketValue = (b: PredictionBucket) =>
 // SCORE PREDICTIONS FOR A COMPLETED OVER
 async function scorePredictionsForOver(
   matchId: string,
+  cycle: number,
   innings: number,
   over: number
 ) {
   const overBalls = await db.ball.findMany({
     where: {
       matchId,
+      cycle,
       innings,
       over
     },
@@ -105,6 +108,7 @@ async function scorePredictionsForOver(
   const predictions = await db.prediction.findMany({
     where: {
       matchId,
+      cycle,
       innings,
       over,
       scored: false
@@ -220,12 +224,14 @@ app.get('/api/matches', async (_q, r) => {
       title: true,
       teamA: true,
       teamB: true,
-      status: true
+      status: true,
+      currentCycle: true
     }
   }));
 });
 
 // BALL HISTORY
+// Retains all historical cycles and globally increasing sequence numbers.
 app.get('/api/matches/:id/balls', async (q, r) => {
   const matchId = getMatchId(q.params.id);
   const since = Math.max(0, Number(q.query.since) || 0);
@@ -243,24 +249,27 @@ app.get('/api/matches/:id/balls', async (q, r) => {
 });
 
 // SCORE
+// Scoreboard only uses the currently active cycle.
 app.get('/api/matches/:id/score', async (q, r) => {
   const matchId = getMatchId(q.params.id);
 
-  const [match, balls] = await Promise.all([
-    db.match.findUnique({
-      where: { id: matchId }
-    }),
-    db.ball.findMany({
-      where: { matchId },
-      orderBy: { seq: 'asc' }
-    })
-  ]);
+  const match = await db.match.findUnique({
+    where: { id: matchId }
+  });
 
   if (!match) {
     return r.status(404).json({
       error: 'Match not found'
     });
   }
+
+  const balls = await db.ball.findMany({
+    where: {
+      matchId,
+      cycle: match.currentCycle
+    },
+    orderBy: { seq: 'asc' }
+  });
 
   const inningsScores = [1, 2].map(innings => {
     const inningsBalls = balls.filter(
@@ -312,6 +321,7 @@ app.get('/api/matches/:id/score', async (q, r) => {
     ...currentScore,
     currentInnings,
     matchStatus: match.status,
+    currentCycle: match.currentCycle,
     innings: inningsScores,
     target: firstInnings.runs + 1,
     balls
@@ -355,6 +365,7 @@ app.post('/api/matches/:id/predictions', requireAuth, async (q, r) => {
     const firstInningsBalls = await db.ball.findMany({
       where: {
         matchId,
+        cycle: match.currentCycle,
         innings: 1
       },
       select: {
@@ -384,6 +395,7 @@ app.post('/api/matches/:id/predictions', requireAuth, async (q, r) => {
     const current = await db.ball.findFirst({
       where: {
         matchId,
+        cycle: match.currentCycle,
         innings: s.data.innings
       },
       orderBy: { seq: 'desc' }
@@ -403,6 +415,7 @@ app.post('/api/matches/:id/predictions', requireAuth, async (q, r) => {
       data: {
         userId: req.user!.id,
         matchId,
+        cycle: match.currentCycle,
         innings: s.data.innings,
         over: s.data.over,
         bucket:
@@ -437,9 +450,23 @@ app.post('/api/matches/:id/predictions', requireAuth, async (q, r) => {
 app.get('/api/matches/:id/leaderboard', async (q, r) => {
   const matchId = getMatchId(q.params.id);
 
+  const match = await db.match.findUnique({
+    where: { id: matchId },
+    select: { currentCycle: true }
+  });
+
+  if (!match) {
+    return r.status(404).json({
+      error: 'Match not found'
+    });
+  }
+
   const rows = await db.prediction.groupBy({
     by: ['userId'],
-    where: { matchId },
+    where: {
+      matchId,
+      cycle: match.currentCycle
+    },
     _sum: { points: true },
     orderBy: { _sum: { points: 'desc' } },
     take: 20
@@ -563,19 +590,28 @@ app.post('/api/matches/:id/ask', async (q, r) => {
     });
   }
 
-  const [match, balls] = await Promise.all([
-    db.match.findUnique({
-      where: { id: matchId }
-    }),
-    db.ball.findMany({
-      where: { matchId },
-      orderBy: { seq: 'asc' }
-    })
-  ]);
+  const match = await db.match.findUnique({
+    where: { id: matchId }
+  });
+
+  if (!match) {
+    return r.status(404).json({
+      error: 'Match not found'
+    });
+  }
+
+  const balls = await db.ball.findMany({
+    where: {
+      matchId,
+      cycle: match.currentCycle
+    },
+    orderBy: { seq: 'asc' }
+  });
 
   if (!balls.length) {
     return r.json({
-      answer: 'There is not enough match data yet to answer that.'
+      answer: 'There is not enough match data yet to answer that.',
+      matchStatus: match.status
     });
   }
 
@@ -636,7 +672,7 @@ app.post('/api/matches/:id/ask', async (q, r) => {
 
   r.json({
     answer,
-    matchStatus: match?.status ?? 'UNKNOWN'
+    matchStatus: match.status
   });
 });
 
@@ -647,7 +683,7 @@ app.post('/api/matches/:id/simulate', requireAuth, requireAdmin, async (q, r) =>
 
   if (!ball) {
     return r.status(409).json({
-      error: 'The match has already finished or does not exist.'
+      error: 'The match does not exist.'
     });
   }
 
@@ -662,6 +698,23 @@ type LiveClient = {
   replaying: boolean;
   pending: any[];
 };
+
+function emitBallsWithCycleTransitions(
+  socket: any,
+  balls: Array<{ cycle: number; seq: number }>,
+  initialCycle: number
+) {
+  let activeCycle = initialCycle;
+
+  for (const ball of balls) {
+    if (ball.cycle !== activeCycle) {
+      socket.emit('cycleStarted', { cycle: ball.cycle });
+      activeCycle = ball.cycle;
+    }
+
+    socket.emit('ball', { type: 'ball', ...ball });
+  }
+}
 
 const liveClients = new Map<string, LiveClient>();
 
@@ -685,17 +738,26 @@ io.on('connection', async (socket) => {
   socket.join(`chat:${matchId}`);
 
   try {
-    const missed = await db.ball.findMany({
-      where: {
-        matchId,
-        seq: { gt: since }
-      },
-      orderBy: { seq: 'asc' }
-    });
+    const [previousBall, missed] = await Promise.all([
+      db.ball.findFirst({
+        where: { matchId, seq: { lte: since } },
+        orderBy: { seq: 'desc' },
+        select: { cycle: true }
+      }),
+      db.ball.findMany({
+        where: {
+          matchId,
+          seq: { gt: since }
+        },
+        orderBy: { seq: 'asc' }
+      })
+    ]);
 
-    for (const ball of missed) {
-      socket.emit('ball', { type: 'ball', ...ball });
-    }
+    emitBallsWithCycleTransitions(
+      socket,
+      missed,
+      previousBall?.cycle ?? 0
+    );
 
     const last = missed.length > 0
       ? missed[missed.length - 1].seq
@@ -703,10 +765,23 @@ io.on('connection', async (socket) => {
 
     client.pending.sort((a, b) => a.seq - b.seq);
 
-    for (const ball of client.pending) {
-      if (ball.seq > last) {
-        socket.emit('ball', ball);
-      }
+    const pendingToSend = client.pending.filter(
+      ball => ball.seq > last
+    );
+
+    if (pendingToSend.length > 0) {
+      const previousPendingBall = await db.ball.findFirst({
+        where: { matchId, seq: { lte: last } },
+        orderBy: { seq: 'desc' },
+        select: { cycle: true }
+      });
+
+      emitBallsWithCycleTransitions(
+        socket,
+        pendingToSend,
+        previousPendingBall?.cycle ??
+          (missed.length > 0 ? missed[missed.length - 1].cycle : 0)
+      );
     }
 
     client.since = Math.max(
@@ -760,18 +835,27 @@ io.on('connection', async (socket) => {
     }
 
     try {
-      const missed = await db.ball.findMany({
-        where: {
-          matchId,
-          seq: { gt: lastSeq }
-        },
-        orderBy: { seq: 'asc' },
-        take: 500
-      });
+      const [previousBall, missed] = await Promise.all([
+        db.ball.findFirst({
+          where: { matchId, seq: { lte: lastSeq } },
+          orderBy: { seq: 'desc' },
+          select: { cycle: true }
+        }),
+        db.ball.findMany({
+          where: {
+            matchId,
+            seq: { gt: lastSeq }
+          },
+          orderBy: { seq: 'asc' },
+          take: 500
+        })
+      ]);
 
-      missed.forEach(ball => {
-        socket.emit('ball', { type: 'ball', ...ball });
-      });
+      emitBallsWithCycleTransitions(
+        socket,
+        missed,
+        previousBall?.cycle ?? 0
+      );
 
     } catch (e) {
       console.error('SYNC ERROR:', e);
@@ -801,20 +885,45 @@ async function addBall(matchId: string) {
       where: { id: matchId }
     });
 
-    if (!match || match.status === 'COMPLETED') {
+    if (!match) {
       return null;
     }
 
+    // A completed demo match starts a new cycle without deleting history.
+    let cycle = match.currentCycle;
+    let cycleStarted = false;
+
+    if (match.status === 'COMPLETED') {
+      cycle += 1;
+      cycleStarted = true;
+
+      await tx.match.update({
+        where: { id: matchId },
+        data: {
+          currentCycle: cycle,
+          status: 'LIVE'
+        }
+      });
+    }
+
+    // Sequence numbers remain globally increasing across all cycles.
     const latest = await tx.ball.findFirst({
       where: { matchId },
       orderBy: { seq: 'desc' }
     });
 
-    let innings = latest?.innings ?? 1;
+    // Only deliveries from the active cycle determine its innings state.
+    const latestCycleBall = await tx.ball.findFirst({
+      where: { matchId, cycle },
+      orderBy: { seq: 'desc' }
+    });
+
+    let innings = latestCycleBall?.innings ?? 1;
 
     let inningsBalls = await tx.ball.findMany({
       where: {
         matchId,
+        cycle,
         innings
       },
       select: {
@@ -834,7 +943,6 @@ async function addBall(matchId: string) {
       0
     );
 
-    // FIX: Allow the second innings to start with zero runs.
     let inningsRunsBefore = inningsBalls.reduce(
       (total, ball) => total + ball.runs + ball.extras,
       0
@@ -915,6 +1023,7 @@ async function addBall(matchId: string) {
       data: {
         matchId,
         seq,
+        cycle,
         innings,
         over,
         ball,
@@ -948,6 +1057,7 @@ async function addBall(matchId: string) {
       const firstInningsBalls = await tx.ball.findMany({
         where: {
           matchId,
+          cycle,
           innings: 1
         },
         select: {
@@ -983,6 +1093,8 @@ async function addBall(matchId: string) {
 
     return {
       ball: saved,
+      cycle,
+      cycleStarted,
       inningsFinished,
       matchStatus
     };
@@ -994,9 +1106,22 @@ async function addBall(matchId: string) {
 
   const {
     ball: saved,
+    cycle,
+    cycleStarted,
     inningsFinished,
     matchStatus
   } = result;
+
+  // Notify connected clients before broadcasting the first ball of a new cycle.
+  if (cycleStarted) {
+    for (const client of liveClients.values()) {
+      if (client.matchId !== matchId) continue;
+
+      if (!client.replaying) {
+        client.socket.emit('cycleStarted', { cycle });
+      }
+    }
+  }
 
   const payload = {
     type: 'ball',
@@ -1044,6 +1169,7 @@ async function addBall(matchId: string) {
   if ((saved.ball === 6 && saved.legal) || inningsFinished) {
     await scorePredictionsForOver(
       matchId,
+      cycle,
       saved.innings,
       saved.over
     );
