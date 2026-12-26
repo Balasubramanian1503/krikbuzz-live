@@ -425,8 +425,10 @@ Latest recorded result:
 The following behaviors were manually verified against the deployed application:
 
 - Fan login and Admin login.
+- Signup and duplicate-email handling (HTTP 409).
 - Fan prediction submission.
-- Admin-only endpoint protection.
+- Prediction scoring: exact (10), adjacent (3), incorrect (0).
+- Admin-only endpoint protection (HTTP 403).
 - Real-time chat between sessions.
 - Chat moderation returning HTTP 422.
 - Chat rate limiting returning HTTP 429.
@@ -434,27 +436,30 @@ The following behaviors were manually verified against the deployed application:
 - WebSocket reconnection.
 - Missed-ball replay after reconnection.
 - Live scoreboard updates without refreshing.
+- Mobile layout check.
 
-### Preliminary 50-client WebSocket load test
+### 50-client WebSocket load test
 
-A 30-second test connected 50 WebSocket clients to the deployed demo match.
+A 60-second test connected 50 WebSocket clients to the deployed demo match. The test measured the time spread between the first and last connected client receiving each new live ball event.
 
 | Metric | Observed result |
 |---|---:|
+| Test duration | 60 seconds |
 | Clients requested | 50 |
 | Clients connected | 50 |
 | Connection errors | 0 |
-| Ball events received | 600 |
-| Unique live ball sequences | 12 |
-| Valid timestamp samples | 47 |
-| Invalid timestamp samples | 553 |
-| Preliminary P50 | 4 ms |
-| Preliminary P95 | 8 ms |
-| Maximum valid sample | 8 ms |
+| Unique live ball sequences | 24 |
+| Fully delivered sequences | 24 |
+| Partially delivered sequences | 0 |
+| Total client events received | 1,200 |
+| Duplicate client events | 0 |
+| P50 broadcast spread | 10.72 ms |
+| P95 broadcast spread | 500.88 ms |
+| Maximum broadcast spread | 598.73 ms |
 
-**Measurement limitation:** The latency calculation used the server-side `createdAt` timestamp compared with the local client clock. Only 47 of 600 received events produced valid latency samples. The 8 ms P95 therefore represents only those valid samples and is not a conclusive end-to-end P95 measurement for all deliveries.
+**Result:** All 24 observed live sequences reached all 50 connected clients, with no partial deliveries or duplicate events. The measured P95 broadcast spread was below one second.
 
-The complete under-one-second P95 requirement remains to be independently validated with a reliable measurement method.
+**Measurement limitation:** Broadcast spread measures the difference between the first and last client receiving the same event. It does not measure absolute server-to-client latency. The test covered 24 live sequences over 60 seconds and does not establish performance under larger workloads.
 
 ## 14. Scalability and Future Improvements
 
