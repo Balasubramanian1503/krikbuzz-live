@@ -3,11 +3,20 @@
 
 ## 1. Overview
 
-Krikbuzz Live is a real-time cricket application built using React, Node.js, Express, PostgreSQL, Prisma and Socket.IO.
+Krikbuzz Live is an always-live cricket application built using React, TypeScript, Node.js, Express, PostgreSQL, Prisma and Socket.IO.
 
-The application provides an always-live demo cricket match, live scoreboard, ball-by-ball updates, fan predictions, leaderboard, moderated chat and an AI-powered match assistant.
+The application provides:
 
-The backend simulator continuously generates deliveries for the demo match. Once a match completes, a new match cycle begins automatically while previous match history remains stored.
+- Continuous demo cricket match simulation.
+- Live scoreboard and ball-by-ball updates.
+- Fan predictions and leaderboard.
+- Moderated real-time chat.
+- AI-powered match commentary and match assistance.
+- Secure authentication and role-based authorization.
+
+The backend simulator continuously generates deliveries for the demo match. When a match completes, a new match cycle starts automatically while previous delivery records remain stored.
+
+The backend acts as the source of truth for match state and application data.
 
 ## 2. High-Level Architecture
 
@@ -20,6 +29,7 @@ flowchart TD
     B --> DB[(PostgreSQL)]
     B --> S[Ball Simulator]
     B --> AI[AI Assistant]
+
     S --> DB
     AI --> DB
 
@@ -47,7 +57,7 @@ flowchart TD
 
 The frontend is developed using React and TypeScript.
 
-Responsibilities:
+### Responsibilities
 
 - Display live match information.
 - Display scoreboard and ball history.
@@ -76,7 +86,7 @@ VITE_SOCKET_URL=https://krikbuzz-api-nmgp.onrender.com
 
 The backend uses Node.js and Express.
 
-Responsibilities:
+### Responsibilities
 
 - User authentication and authorization.
 - Match and scoreboard operations.
@@ -86,7 +96,7 @@ Responsibilities:
 - AI commentary and match questions.
 - Socket.IO event broadcasting.
 
-The backend is the source of truth for match state and application data.
+The backend controls match state and validates operations before storing data in PostgreSQL.
 
 ## 5. Database Design
 
@@ -166,8 +176,17 @@ erDiagram
 - Ball sequence numbers are unique per match.
 - Predictions are unique per user, match, cycle, innings and over.
 - Foreign keys maintain relationships between records.
-- Cycle numbers separate repeated demo matches.
+- Cycle numbers distinguish repeated demo match sessions.
 - Previous ball records are retained.
+- Sequence numbers continue increasing across match cycles.
+
+### Why cycles are used
+
+The simulator continuously restarts the demo match after completion.
+
+The `cycle` field identifies which session a ball belongs to. This allows the application to display the active match independently while preserving historical deliveries.
+
+The global sequence number helps clients identify the latest delivery and recover missed events after reconnection.
 
 ## 6. Always-Live Match Simulator
 
@@ -181,7 +200,7 @@ flowchart TD
     B --> C[Read Current Match State]
     C --> D[Generate Next Delivery]
     D --> E[Save Ball in PostgreSQL]
-    E --> F[Update Scoreboard]
+    E --> F[Update Match State]
     F --> G[Broadcast Ball Event]
     G --> H{Match Completed?}
     H -->|No| I[Wait for Next Tick]
@@ -195,11 +214,18 @@ flowchart TD
 
 - The simulator is server-side.
 - Browser refreshes do not reset match state.
-- A database advisory lock protects concurrent match updates.
+- A PostgreSQL advisory transaction lock protects concurrent match updates.
 - Ball sequence numbers continue increasing globally.
 - Each ball is persisted before broadcasting.
 - Completed match cycles remain available in database history.
 - A new cycle starts automatically after completion.
+- The simulator interval is approximately 2.5 seconds.
+
+### Concurrency consideration
+
+The current simulator is designed for a single backend instance.
+
+Running multiple backend instances without coordinating simulator ownership could result in duplicate simulator workers. A dedicated worker or distributed lease mechanism is required before horizontal scaling.
 
 ## 7. Real-Time Communication
 
@@ -215,8 +241,8 @@ Connection example:
 
 1. Simulator generates a delivery.
 2. Backend stores the delivery in PostgreSQL.
-3. Backend broadcasts the ball event.
-4. Connected clients receive the event.
+3. Backend creates the ball event payload.
+4. Connected clients receive the event through Socket.IO.
 5. Frontend updates the scoreboard and ball history.
 
 ### Reconnection and replay
@@ -236,7 +262,16 @@ sequenceDiagram
     S-->>C: Continue live delivery
 ```
 
-This mechanism helps clients recover missed deliveries after temporary disconnection.
+### Replay mechanism
+
+- Client sends its last received sequence number.
+- Server temporarily buffers new live events.
+- Server queries persisted balls after the supplied sequence.
+- Historical deliveries are emitted in sequence order.
+- Buffered live events are delivered after replay.
+- Client continues receiving new live events.
+
+This mechanism helps clients recover missed deliveries after temporary disconnection without requiring a full page refresh.
 
 ## 8. Prediction System
 
@@ -271,7 +306,7 @@ The leaderboard displays earned prediction points.
 
 The chat system supports real-time communication between authenticated users.
 
-Features:
+### Features
 
 - Authenticated message submission.
 - Message history.
@@ -280,6 +315,8 @@ Features:
 - Maximum five messages per ten seconds per account.
 
 Blocked content receives an HTTP 422 response.
+
+Excessive chat requests receive an HTTP 429 response.
 
 ## 10. AI Match Assistant
 
@@ -293,10 +330,11 @@ The application provides AI-powered commentary and match questions.
 
 ### Ask-the-match
 
-- Uses stored match information and database aggregates for numeric match facts.
+- Uses stored match information and database aggregates for numerical match facts.
 - Supports predefined match-related questions.
 - Refuses unsupported questions.
 - Does not invent scores or match statistics.
+- Refuses unsupported future match-result predictions.
 
 The database remains the source of truth for numerical match information.
 
@@ -313,8 +351,15 @@ The database remains the source of truth for numerical match information.
 | API rate limiting | Express Rate Limit |
 | Chat rate limiting | Five messages per ten seconds |
 | Database access | Prisma |
+| Chat moderation | Content validation and moderation logic |
 
-Sensitive information is stored in environment variables rather than source code.
+### Authentication and authorization
+
+- Passwords are stored as bcrypt hashes.
+- JWT tokens are used to authenticate protected requests.
+- User roles are checked on the backend.
+- FAN users cannot access ADMIN-only endpoints.
+- Sensitive environment variables are not stored in source code.
 
 ## 12. Deployment Architecture
 
@@ -350,23 +395,88 @@ Health endpoint:
 
 https://krikbuzz-api-nmgp.onrender.com/api/health
 
-## 13. Scalability and Future Improvements
+## 13. Testing and Verification
+
+### Automated tests
+
+Backend tests are executed using:
+
+```bash
+npm test -w api
+```
+
+Latest recorded result:
+
+| Metric | Result |
+|---|---:|
+| Total tests | 17 |
+| Passed | 17 |
+| Failed | 0 |
+
+### Build verification
+
+| Component | Result |
+|---|---|
+| Backend TypeScript build | Passed |
+| Frontend TypeScript and Vite build | Passed |
+
+### Production verification
+
+The following behaviors were manually verified against the deployed application:
+
+- Fan login and Admin login.
+- Fan prediction submission.
+- Admin-only endpoint protection.
+- Real-time chat between sessions.
+- Chat moderation returning HTTP 422.
+- Chat rate limiting returning HTTP 429.
+- Automatic match cycle restart.
+- WebSocket reconnection.
+- Missed-ball replay after reconnection.
+- Live scoreboard updates without refreshing.
+
+### Preliminary 50-client WebSocket load test
+
+A 30-second test connected 50 WebSocket clients to the deployed demo match.
+
+| Metric | Observed result |
+|---|---:|
+| Clients requested | 50 |
+| Clients connected | 50 |
+| Connection errors | 0 |
+| Ball events received | 600 |
+| Unique live ball sequences | 12 |
+| Valid timestamp samples | 47 |
+| Invalid timestamp samples | 553 |
+| Preliminary P50 | 4 ms |
+| Preliminary P95 | 8 ms |
+| Maximum valid sample | 8 ms |
+
+**Measurement limitation:** The latency calculation used the server-side `createdAt` timestamp compared with the local client clock. Only 47 of 600 received events produced valid latency samples. The 8 ms P95 therefore represents only those valid samples and is not a conclusive end-to-end P95 measurement for all deliveries.
+
+The complete under-one-second P95 requirement remains to be independently validated with a reliable measurement method.
+
+## 14. Scalability and Future Improvements
 
 The current simulator is intended for a single backend instance.
 
 For horizontal scaling:
 
-- Redis Pub/Sub and a Socket.IO Redis adapter can distribute events.
+- Redis Pub/Sub and a Socket.IO Redis adapter can distribute events across backend instances.
 - A dedicated simulator worker should ensure only one active simulator generates deliveries.
+- A distributed lease or leader-election mechanism can coordinate simulator ownership.
 - Database connection pooling can improve database efficiency.
 - Caching can reduce repeated database reads.
-- Load testing should measure concurrent client performance.
+- Backpressure and connection limits can improve WebSocket reliability.
 - Monitoring should track latency, errors and connection health.
+- Load testing should measure concurrent client performance using reliable timestamps.
 
-The application should be load-tested before making claims about high concurrent-user capacity.
+The application should undergo additional load testing before making claims about larger concurrent-user capacity.
 
-## 14. Conclusion
+## 15. Conclusion
 
 Krikbuzz Live combines a continuous cricket simulator, real-time communication, prediction scoring, secure authentication and grounded AI match assistance.
 
 Its architecture separates the frontend, backend and database while keeping the backend responsible for match state and data consistency.
+
+The project demonstrates real-time application development, persistent event history, reconnect recovery, role-based security and AI integration in a deployed cricket application.
